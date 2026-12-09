@@ -184,8 +184,8 @@ exit 0
 FAILING_SHIM = "#!/bin/sh\nexit 1\n"
 
 NGINX_FUNCTIONS = ("choose_nginx_layout", "is_stock_file", "interrogate_existing_setup", "get_ssl_cert_path", "get_ssl_key_path",
-                   "render_template", "note_stock_server_block", "ensure_conf_d_included", "reload_nginx", "validate_and_reload_nginx",
-                   "install_nginx_config")
+                   "render_template", "note_stock_server_block", "ensure_conf_d_included", "reload_nginx", "start_nginx", "validate_and_reload_nginx",
+                   "save_original_default", "install_nginx_config")
 
 
 def _nginx_run(conf=SLACKWARE_CONF, sites=False, answers=None, existing=None, **flags):
@@ -210,7 +210,7 @@ def _nginx_run(conf=SLACKWARE_CONF, sites=False, answers=None, existing=None, **
             os.chmod(os.path.join(bin_dir, name), stat.S_IRWXU)
         script = os.path.join(work, "run.sh")
         with open(script, "w") as f:
-            f.write("set -eu\n" + _header() + f'SCRIPT_DIR="{os.path.dirname(INSTALL)}"\nNGINX_DIR="{nginx_dir}"\nDOMAIN=""\n'
+            f.write("set -eu\n" + _header() + f'SCRIPT_DIR="{os.path.dirname(INSTALL)}"\nNGINX_DIR="{nginx_dir}"\nSTATE_DIR="{os.path.join(work, "dd-state")}"\nDOMAIN=""\n'
                     + "EDIT_NGINX_CONF=${DD_EDIT:-0}\n" + "".join(_function(n) for n in NGINX_FUNCTIONS) + "install_nginx_config\necho RUN-FINISHED\n")
         env = dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], DD_STATE=state, **{k: str(v) for k, v in flags.items()})
         if answers is None:
@@ -227,9 +227,56 @@ def _nginx_run(conf=SLACKWARE_CONF, sites=False, answers=None, existing=None, **
                 "default": read("sites-available/default"), "gate": read("dwarvendash-gate.conf"),
                 "backups": sorted(n for n in os.listdir(nginx_dir) if n.startswith("nginx.conf.bak.")),
                 "backup_text": next((read(n) for n in sorted(os.listdir(nginx_dir)) if n.startswith("nginx.conf.bak.")), None),
+                "original": (open(os.path.join(work, "dd-state", "original-default")).read() if os.path.exists(os.path.join(work, "dd-state", "original-default")) else None),
                 "nginx_calls": open(nginx_log).read().splitlines() if os.path.exists(nginx_log) else []}
     finally:
         shutil.rmtree(work, ignore_errors=True)
+
+
+def _reload_run(shims, arg="start"):
+    """validate_and_reload_nginx with stand-in commands. shims: {command: script body}. -> (code, output, calls made)."""
+    work = tempfile.mkdtemp(prefix="dd-rl-")
+    try:
+        calls = os.path.join(work, "calls.log")
+        bindir = os.path.join(work, "bin")
+        os.mkdir(bindir)
+        for name, body in shims.items():
+            path = os.path.join(bindir, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n" + f'echo "{name} $*" >> {calls}\n' + body)
+            os.chmod(path, stat.S_IRWXU)
+        script = os.path.join(work, "run.sh")
+        with open(script, "w") as f:
+            f.write("set -eu\n" + _header() + "".join(_function(n) for n in ("reload_nginx", "start_nginx", "validate_and_reload_nginx"))
+                    + f"validate_and_reload_nginx {arg}\necho RUN-FINISHED\n")
+        env = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"])
+        done = subprocess.run(["sh", script], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=30)
+        return done.returncode, done.stdout + done.stderr, open(calls).read().splitlines() if os.path.exists(calls) else []
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _start_checks(r):
+    """A stopped nginx (Fedora and RHEL leave it stopped): the reload fails, and the installer starts it."""
+    ok = "exit 0\n"
+    # A stopped nginx also fails the last reload fallback, `nginx -s reload` (no master process to signal).
+    nginx = '[ "$1" = "-s" ] && exit 1\nexit 0\n'
+    stopped = 'case "$1" in reload|is-enabled) exit 1 ;; esac\nexit 0\n'
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": stopped, "service": "exit 1\n"})
+    r.check("reload: a stopped nginx is started with restart, not left for the person to find",
+            code == 0 and "systemctl restart nginx" in calls and "nginx is running now" in out, (code, out[-300:], calls))
+    r.check("reload: and it says it is not enabled at boot, with the command", "systemctl enable nginx" in out, out[-300:])
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": 'case "$1" in reload) exit 1 ;; esac\nexit 0\n'})
+    r.check("reload: an nginx already enabled at boot is not told to enable it", "systemctl enable nginx" not in out and "nginx is running now" in out, out[-300:])
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": ok})
+    r.check("reload: a reload that works never restarts nginx", "systemctl restart nginx" not in calls and "nginx is running now" not in out, (out[-200:], calls))
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": stopped, "service": "exit 1\n"}, arg="")
+    r.check("reload: uninstall (no argument) never starts a stopped nginx", not any("restart" in c for c in calls) and "Could not reload or start" in out, (out[-300:], calls))
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": "exit 1\n", "service": "exit 1\n"})
+    r.check("reload: when nothing can start it either, it says so with the commands and still finishes",
+            code == 0 and "Could not reload or start nginx" in out and "systemctl restart nginx" in out and "RUN-FINISHED" in out, (code, out[-300:]))
+    code, out, calls = _reload_run({"nginx": nginx, "systemctl": "exit 1\n", "service": 'case "$2" in reload) exit 1 ;; esac\nexit 0\n'})
+    r.check("reload: a system with only the service command is covered", "service nginx restart" in calls and "nginx is running now" in out, (out[-200:], calls))
 
 
 def _include_tool(args, text=None):
@@ -330,6 +377,14 @@ def run_nginx_and_pip(r):
     e = _nginx_run(conf=DEBIAN_CONF, sites=True)
     r.check("nginx layout: with sites-available (Debian) it is still sites-available/default, not conf.d",
             e["default"] and "DwarvenDash nginx site config" in e["default"] and e["dwarvendash"] is None and e["conf"] == DEBIAN_CONF, e["out"][-300:])
+
+    _start_checks(r)
+    stock = open(os.path.join(os.path.dirname(INSTALL), "nginx", "stock-default-reference.conf")).read()
+    e2 = _nginx_run(conf=DEBIAN_CONF, sites=True, existing=("sites-available/default", stock))
+    r.check("nginx layout: the stock default site is kept, exactly, before DwarvenDash replaces it (for uninstall to put back)",
+            e2["original"] == stock and "DwarvenDash nginx site config" in e2["default"], (e2["original"] and e2["original"][:80], e2["out"][-300:]))
+    e3 = _nginx_run(conf=DEBIAN_CONF, sites=True)
+    r.check("nginx layout: nothing was there, so no original is kept", e3["original"] is None, e3["out"][-200:])
 
     f = _nginx_run(existing=("conf.d/dwarvendash.conf", "# somebody else's file\n"))
     r.check("nginx layout: a dwarvendash.conf that is not ours is left alone with no terminal", f["dwarvendash"] == "# somebody else's file\n" and "leaving it alone" in f["out"] and f["code"] == 0, f["out"][-300:])

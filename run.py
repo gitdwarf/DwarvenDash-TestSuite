@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import dd_harness as h  # noqa: E402
 
-MODULES = ["panels", "widgets", "levels", "absolute", "sweep", "status", "icons", "static", "version", "bookmarks", "theme", "header", "probe", "layout", "hostinfo", "gpu", "installer", "sysvinit", "stoptree", "identity", "login", "reload", "proxy", "numsize", "temps", "disks", "cleanup", "logo", "sensorprobe", "uninstall", "dots", "overflow", "flipboard"]
+MODULES = ["panels", "widgets", "levels", "absolute", "sweep", "status", "icons", "static", "version", "bookmarks", "theme", "header", "probe", "layout", "hostinfo", "gpu", "installer", "sysvinit", "stoptree", "identity", "login", "reload", "proxy", "numsize", "temps", "disks", "cleanup", "logo", "sensorprobe", "uninstall", "dots", "overflow", "flipboard", "selinux"]
 
 
 def main(argv):

@@ -18,11 +18,11 @@ ROOT = os.path.dirname(INSTALL)
 MARK = "# DwarvenDash nginx site config\n"
 FUNCTIONS = ("detect_init", "reload_nginx", "validate_and_reload_nginx", "choose_nginx_layout", "uninstall_confirm",
              "uninstall_empty_group", "uninstall_nginx_config", "run_uninstall", "get_ssl_cert_path", "get_ssl_key_path",
-             "write_default_site", "restore_welcome_page", "uninstall_cleanup", "uninstall_services", "uninstall_files",
+             "write_default_site", "restore_welcome_page", "uninstall_cleanup", "uninstall_services", "uninstall_selinux", "uninstall_files",
              "uninstall_account")
 
 
-def _sh(body, shims=None, tree=None, www="/nonexistent", root=""):
+def _sh(body, shims=None, tree=None, www="/nonexistent", root="", state="/nonexistent-state"):
     """Run body with the uninstall functions loaded. shims: {command: script body} put first on PATH."""
     work = tempfile.mkdtemp(prefix="dd-un-")
     try:
@@ -34,7 +34,7 @@ def _sh(body, shims=None, tree=None, www="/nonexistent", root=""):
         script = os.path.join(work, "run.sh")
         with open(script, "w") as f:
             f.write("set -eu\n" + _header() + 'GROUP_NAME=dwarvendash\nSERVICE_ACCOUNT=dwarvendash-svc\n'
-                    f'INSTALL_DIR=/opt/dwarvendash\nSCRIPT_DIR="{ROOT}"\nNGINX_DIR="{tree}"\nWWW_DIR="{www}"\nROOT_DIR="{root}"\nUNINSTALL_PLAN=plan\n'
+                    f'INSTALL_DIR=/opt/dwarvendash\nSCRIPT_DIR="{ROOT}"\nNGINX_DIR="{tree}"\nWWW_DIR="{www}"\nROOT_DIR="{root}"\nSTATE_DIR="{state}"\nSELINUX_BOOL=httpd_can_network_connect\nUNINSTALL_PLAN=plan\n'
                     + "".join(_function(n) for n in FUNCTIONS) + body)
         done = subprocess.run(["sh", script], capture_output=True, text=True, stdin=subprocess.DEVNULL,
                               env=dict(os.environ, PATH=work + os.pathsep + os.environ["PATH"]), timeout=30)
@@ -83,13 +83,13 @@ def run(browser, r):
 
     # The order, and that a refusal stops before any step.
     steps = "".join(f'{n}() {{ echo STEP-{n}; }}\n' for n in (
-        "uninstall_empty_group", "uninstall_cleanup", "uninstall_services", "uninstall_files",
-        "uninstall_nginx_config", "uninstall_account"))
+        "uninstall_empty_group", "uninstall_cleanup", "uninstall_services", "uninstall_selinux",
+        "uninstall_nginx_config", "uninstall_files", "uninstall_account"))
     code, out = _sh(steps + "run_uninstall --yes\n", tree="/nonexistent")
     order = [line.split("STEP-")[1] for line in out.splitlines() if line.startswith("STEP-")]
-    r.check("uninstall: the steps run in order, group first, then cleanup, then services, files, nginx, account",
-            order == ["uninstall_empty_group", "uninstall_cleanup", "uninstall_services", "uninstall_files",
-                      "uninstall_nginx_config", "uninstall_account"], order)
+    r.check("uninstall: the steps run in order, group, cleanup, services, SELinux, nginx, then files and the account (nginx before files, which hold its saved original)",
+            order == ["uninstall_empty_group", "uninstall_cleanup", "uninstall_services", "uninstall_selinux",
+                      "uninstall_nginx_config", "uninstall_files", "uninstall_account"], order)
     code, out = _sh(steps + "run_uninstall\n", tree="/nonexistent")
     r.check("uninstall: a refused confirmation runs no step and exits 2", code == 2 and "STEP-" not in out, (code, out))
     code, out = _sh(steps + "run_uninstall --bogus\n", tree="/nonexistent")
@@ -140,6 +140,34 @@ def run(browser, r):
     finally:
         shutil.rmtree(tree)
         shutil.rmtree(www)
+
+    # The original default site, kept at install, comes back exactly, whatever it was.
+    www = tempfile.mkdtemp(prefix="dd-www-")
+    state = tempfile.mkdtemp(prefix="dd-state-")
+    original = "# the system's own default\nserver {\n  listen 80 default_server;\n  root /usr/share/other-distro/html;\n}\n"
+    open(os.path.join(state, "original-default"), "w").write(original)
+    tree, target = _tree("sites", MARK + "server { include /etc/nginx/dwarvendash-gate.conf; }\n")
+    try:
+        code, out = _sh("uninstall_nginx_config\n", NGINX_OK, tree, www, state=state)
+        r.check("uninstall nginx: the original default site kept at install is put back exactly", code == 0 and open(target).read() == original, (code, open(target).read(), out))
+        r.check("uninstall nginx: and its pieces are still removed", not os.path.exists(os.path.join(tree, "dwarvendash-gate.conf")), out)
+    finally:
+        shutil.rmtree(tree)
+        shutil.rmtree(www)
+        shutil.rmtree(state)
+
+    # No copy was kept (the original was missing at install, or was deleted since): a plain default, as before.
+    www = tempfile.mkdtemp(prefix="dd-www-")
+    state = tempfile.mkdtemp(prefix="dd-state-")
+    tree, target = _tree("sites", MARK + "server { include /etc/nginx/dwarvendash-gate.conf; }\n")
+    try:
+        code, out = _sh("uninstall_nginx_config\n", NGINX_OK, tree, www, state=state)
+        r.check("uninstall nginx: with no copy kept a plain default site is written and it says so",
+                code == 0 and "listen 80 default_server;" in open(target).read() and "No copy of the original" in out, (code, out))
+    finally:
+        shutil.rmtree(tree)
+        shutil.rmtree(www)
+        shutil.rmtree(state)
 
     # An HTTPS install goes back to an HTTPS default site with the same certificate.
     www = tempfile.mkdtemp(prefix="dd-www-")

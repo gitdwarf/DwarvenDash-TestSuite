@@ -10,6 +10,7 @@ offered only while the machine has a GPU.
 """
 
 import os
+import re
 import shutil
 import stat
 import sys
@@ -154,9 +155,90 @@ def _amd(r):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _intel_tree(root, cards):
+    """cards: {name: {file: content}}, written under sys/class/drm/<name> (Intel's RC6 counter is on the card, not on device/)."""
+    for name, files in cards.items():
+        for fname, content in files.items():
+            path = os.path.join(root, "sys", "class", "drm", name, fname)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(content + "\n")
+
+
+INTEL = {"device/vendor": "0x8086", "power/rc6_residency_ms": "1000"}
+
+
+def _intel(r):
+    """Load from the time the GPU spent out of RC6 sleep, with a stand-in clock so every number is exact."""
+    root = tempfile.mkdtemp(prefix="dd-intel-")
+    try:
+        counter = os.path.join(root, "sys", "class", "drm", "card0", "power", "rc6_residency_ms")
+        r.check("gpu: no drm tree is no Intel cards", gpu.intel(root) == [])
+        _intel_tree(root, {"card0": INTEL})
+        clock = {"t": 100.0, "waits": 0, "slept_during_wait": 200}
+
+        def say(ms):
+            with open(counter, "w") as f:
+                f.write(f"{ms}\n")
+
+        def wait(seconds):
+            clock["waits"] += 1
+            clock["t"] += seconds
+            say(1000 + clock["slept_during_wait"])
+
+        def look(after, slept, base=[1200]):
+            clock["t"] += after
+            base[0] += slept
+            say(base[0])
+            return gpu.intel(root, clock=lambda: clock["t"], wait=wait)
+
+        gpu.forget()
+        first = gpu.intel(root, clock=lambda: clock["t"], wait=wait)
+        r.check("gpu: the first sight of an Intel card waits once for a second look and reports the time it was awake",
+                len(first) == 1 and abs(first[0]["util_percent"] - 20.0) < 0.01 and clock["waits"] == 1, (first, clock))
+        r.check("gpu: an Intel card is load only: no memory, no temperature, named Intel Graphics",
+                first[0]["mem_used_bytes"] is None and first[0]["mem_total_bytes"] is None and first[0]["temp_c"] is None
+                and first[0]["name"] == "Intel Graphics", first)
+        awake = lambda found: round(found[0]["util_percent"], 2)
+        r.check("gpu: the load is rounded to one decimal like the other percentages, not a long fraction",
+                look(1.5, 1)[0]["util_percent"] == 99.9, "")
+        r.check("gpu: a GPU that slept the whole time is 0% and one that never slept is 100%",
+                awake(look(1.5, 1500)) == 0.0 and awake(look(1.5, 0)) == 100.0, "")
+        r.check("gpu: half asleep is 50%", awake(look(1.5, 750)) == 50.0, "")
+        r.check("gpu: a look sooner than the minimum repeats the last answer", awake(look(0.1, 0)) == 50.0, "")
+        r.check("gpu: and does not move the baseline (the next look measures from the last full one)",
+                awake(look(1.4, 750)) == 50.0, "")
+        r.check("gpu: it never asks for a second look again", clock["waits"] == 1, clock)
+        say(10)
+        clock["t"] += 1.5
+        back = gpu.intel(root, clock=lambda: clock["t"], wait=wait)
+        r.check("gpu: a counter that went backwards (resume, driver reload) keeps the last answer instead of failing",
+                len(back) == 1 and awake(back) == 50.0, back)
+        say(1510)
+        clock["t"] += 1.5
+        r.check("gpu: and the next look after it measures again", awake(gpu.intel(root, clock=lambda: clock["t"], wait=wait)) in (0.0, 100.0), "")
+        _intel_tree(root, {"card0-eDP-1": INTEL, "card1": dict(INTEL, **{"device/vendor": "0x1002"}), "card2": {"device/vendor": "0x8086"},
+                           "card3": {"device/vendor": "0x8086", "gt/gt0/rc6_residency_ms": "5000"},
+                           "card4": {"device/vendor": "0x8086", "power/rc6_residency_ms": "not a number"}})
+        gpu.forget()
+        found = gpu.intel(root, clock=lambda: clock["t"], wait=lambda s: clock.__setitem__("t", clock["t"] + s))
+        r.check("gpu: connectors, other vendors, cards with no counter and unreadable counters are not Intel cards, and the per-tile counter is read",
+                len(found) == 2, found)
+        gpu.forget()
+        os.environ["DWARVENDASH_NVIDIA_SMI"] = "/nonexistent/nvidia-smi"
+        every = gpu.readings(root)
+        r.check("gpu: Intel cards join the list after NVIDIA and AMD, numbered from zero",
+                [g["index"] for g in every] == list(range(len(every))) and len(every) == 2, every)
+    finally:
+        os.environ.pop("DWARVENDASH_NVIDIA_SMI", None)
+        gpu.forget()
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def run(browser, r):
     _readers(r)
     _amd(r)
+    _intel(r)
 
     def write_panels(panels):
         import json
@@ -209,6 +291,29 @@ def run(browser, r):
     r.check("gpu: an AMD card is another card after the NVIDIA ones", "gpu2 load" in [x[0] for x in _bars(page, "gpu-bars")], _bars(page, "gpu-bars"))
     r.check("gpu: and its temperature reaches the page with the card", page.evaluate("latestSnap.gpu.map(g => g.temp_c)")[2] == 55, page.evaluate("latestSnap.gpu"))
     shutil.rmtree(os.path.join(h.HOST_DIR, "sys", "class", "drm"), ignore_errors=True)
+
+    # An Intel-only machine (no NVIDIA, no AMD): the panel is offered with its load and nothing else.
+    os.remove(h.FAKE_SMI)
+    gpu.forget()
+    _intel_tree(h.HOST_DIR, {"card0": INTEL})
+    time.sleep(4)
+    page.click("#launcher-modify-toggle")
+    rows = _bars(page, "gpu-bars")
+    r.check("gpu: an Intel-only machine gets the GPU panel with just its load", [x[0] for x in rows] == ["load"], rows)
+    r.check("gpu: its load is a whole-number-and-one-decimal figure, not twelve digits", re.fullmatch(r"\d{1,3}(\.\d)?%", rows[0][1]) is not None, rows)
+    page.wait_for_selector("#gpu-panel .panel-part-temp", timeout=10000)
+    parts = page.eval_on_selector_all("#gpu-panel .panel-part", "bs => bs.map(b => [b.textContent, b.classList.contains('on'), b.disabled, b.classList.contains('unavailable')])")
+    r.check("gpu: Memory and Temp are shown as unavailable on Intel (not lit, not clickable), and Load as the one thing on",
+            parts == [["Load", True, True, False], ["Memory", False, True, True], ["Temp", False, True, True]], parts)
+    page.evaluate("changePanel('gpu', {parts: ['mem']})")
+    time.sleep(2.5)
+    rows = _bars(page, "gpu-bars")
+    r.check("gpu: a saved choice of memory only does not leave an Intel GPU's panel empty (it shows what exists)", [x[0] for x in rows] == ["load"], rows)
+    page.evaluate("changePanel('gpu', {parts: ['load', 'mem', 'temp']})")
+    page.click("#launcher-modify-toggle")
+    shutil.rmtree(os.path.join(h.HOST_DIR, "sys", "class", "drm"), ignore_errors=True)
+    _say(h.FAKE_SMI, ONE)
+    time.sleep(3)
 
     h.enter_modify(page)
     page.locator(f"#{h.PANEL_EL['gpu']} .panel-remove").click()
